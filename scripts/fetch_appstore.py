@@ -121,6 +121,8 @@ def is_app_download(product_type: str) -> bool:
         return False
     if pt.startswith("7"):
         return False
+    if pt.startswith("3"):
+        return False   
     return True
 
 
