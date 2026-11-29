@@ -6,7 +6,12 @@ on:
     # Pacific, so we try twice. GitHub may delay scheduled runs under load.
     - cron: "0 15 * * *"   # ~07:00 US Pacific
     - cron: "0 23 * * *"   # ~15:00 US Pacific
-  workflow_dispatch: {}     # lets you run it manually from the Actions tab
+  workflow_dispatch:        # lets you run it manually from the Actions tab
+    inputs:
+      setup_analytics:
+        description: "Set up analytics (one time, needs the ASC_ADMIN_* secrets)"
+        type: boolean
+        default: false
 
 jobs:
   push:
@@ -30,6 +35,11 @@ jobs:
           ASC_VENDOR_NUMBER: ${{ secrets.ASC_VENDOR_NUMBER }}
           TRMNL_WEBHOOK_URL: ${{ secrets.TRMNL_WEBHOOK_URL }}
           ASC_APP_ID: ${{ secrets.ASC_APP_ID }}        # optional: one app (numeric ID); blank = whole account
+          # Analytics (impressions, page views, conversion rate):
+          ASC_ANALYTICS_REQUEST_ID: ${{ secrets.ASC_ANALYTICS_REQUEST_ID }}
+          ASC_ADMIN_KEY_ID: ${{ secrets.ASC_ADMIN_KEY_ID }}            # only for the one-time setup
+          ASC_ADMIN_PRIVATE_KEY: ${{ secrets.ASC_ADMIN_PRIVATE_KEY }}  # only for the one-time setup
+          SETUP_ANALYTICS: ${{ inputs.setup_analytics }}
           # Optional overrides:
           # ASC_STOREFRONT: us
           # TOP_APPS: "6"
