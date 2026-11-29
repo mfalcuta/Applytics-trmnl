@@ -184,18 +184,55 @@ def to_int(value: str) -> int:
         return 0
 
 
+# In-app purchase product IDs whose proceeds count as revenue (comma-separated).
+# In Sales reports an in-app purchase row carries the purchase's own Apple ID,
+# not the app's, so ASC_APP_ID alone would drop every purchase. Matching on the
+# product ID (the report's SKU column) fixes that. Empty = all proceeds of the
+# filtered app(s), as before.
+IAP_PRODUCTS = {x.strip() for x in (env("ASC_IAP_PRODUCTS", "") or "").split(",") if x.strip()}
+# Proceeds arrive in each storefront's currency (EUR, USD, GBP, ...). They're
+# converted to this one currency with the European Central Bank's daily rates.
+PROCEEDS_CURRENCY = (env("PROCEEDS_CURRENCY", "EUR") or "EUR").strip().upper()
+RATES_URL = "https://api.frankfurter.dev/v1/latest"
+
+
+def fetch_rates() -> dict[str, float]:
+    """1 EUR = rate units of each currency (ECB reference rates, no key needed)."""
+    try:
+        resp = requests.get(RATES_URL, params={"base": "EUR"}, timeout=20)
+        resp.raise_for_status()
+        rates = {k.upper(): float(v) for k, v in resp.json().get("rates", {}).items()}
+        rates["EUR"] = 1.0
+        return rates
+    except (requests.RequestException, ValueError) as exc:
+        print(f"WARNING: exchange rates unavailable ({exc}); proceeds in other "
+              f"currencies than {PROCEEDS_CURRENCY} are left out.")
+        return {PROCEEDS_CURRENCY: 1.0} if PROCEEDS_CURRENCY != "EUR" else {"EUR": 1.0}
+
+
+def convert(amount: float, cur: str, rates: dict[str, float]) -> float | None:
+    """Amount in `cur` -> PROCEEDS_CURRENCY, or None if a rate is missing."""
+    if cur == PROCEEDS_CURRENCY:
+        return amount
+    if cur not in rates or PROCEEDS_CURRENCY not in rates:
+        return None
+    return amount / rates[cur] * rates[PROCEEDS_CURRENCY]
+
+
 def collect(token: str):
     """
     Pull DAYS_BACK daily reports and build:
-      by_date[date] = {"downloads": int, "revenue": float}
+      by_date[date] = {"downloads": int, "revenue": float, "purchases": int}
       apps[apple_id] = {"name", "downloads", "revenue"}  (30-day totals)
-      currency: dominant proceeds currency
+      currency: PROCEEDS_CURRENCY
     """
     by_date: dict[str, dict] = {}
     app_totals: dict[str, dict] = defaultdict(
         lambda: {"name": "", "downloads": 0, "revenue": 0.0}
     )
-    currency_totals: dict[str, float] = defaultdict(float)
+    rates = fetch_rates()
+    missing_rates: dict[str, float] = defaultdict(float)
+    main_app = sorted(APP_FILTER)[0] if APP_FILTER else ""
 
     today = datetime.now(timezone.utc).date()
     # day 1 = yesterday (today's report never exists yet)
@@ -208,39 +245,54 @@ def collect(token: str):
 
         day_downloads = 0
         day_revenue = 0.0
+        day_purchases = 0
         within_30 = offset <= 30
 
         for row in rows:
             units = to_int(row.get("Units", "0"))
             # "Developer Proceeds" is per-unit; row total = units * proceeds.
+            # Refunds come through as negative units, so they subtract.
             proceeds = to_float(row.get("Developer Proceeds", "0")) * units
             product_type = row.get("Product Type Identifier", "")
-            cur = (row.get("Currency of Proceeds") or "USD").strip() or "USD"
+            cur = (row.get("Currency of Proceeds") or "USD").strip().upper() or "USD"
             apple_id = (row.get("Apple Identifier") or "").strip()
+            sku = (row.get("SKU") or "").strip()
             title = (row.get("Title") or "").strip()
 
+            # --- Proceeds -------------------------------------------------
+            if IAP_PRODUCTS:
+                counts_revenue = sku in IAP_PRODUCTS
+            else:
+                counts_revenue = not APP_FILTER or apple_id in APP_FILTER
+            if counts_revenue and proceeds:
+                value = convert(proceeds, cur, rates)
+                if value is None:
+                    missing_rates[cur] += proceeds
+                else:
+                    day_revenue += value
+                    if within_30:
+                        app_totals[main_app or apple_id]["revenue"] += value
+            if counts_revenue and IAP_PRODUCTS:
+                day_purchases += units
+
+            # --- Downloads ------------------------------------------------
             if APP_FILTER and apple_id not in APP_FILTER:
                 continue  # scoped to specific app(s) via ASC_APP_ID
-
             if is_app_download(product_type):
                 day_downloads += units
-
-            day_revenue += proceeds
-            currency_totals[cur] += proceeds
-
-            # Per-app 30-day rollup (downloads + revenue).
-            if within_30 and apple_id:
-                a = app_totals[apple_id]
-                if title:
-                    a["name"] = title
-                if is_app_download(product_type):
+                if within_30 and apple_id:
+                    a = app_totals[apple_id]
+                    if title:
+                        a["name"] = title
                     a["downloads"] += units
-                a["revenue"] += proceeds
 
-        by_date[date_str] = {"downloads": day_downloads, "revenue": day_revenue}
+        by_date[date_str] = {"downloads": day_downloads, "revenue": day_revenue,
+                             "purchases": day_purchases}
 
-    currency = max(currency_totals, key=currency_totals.get) if currency_totals else "USD"
-    return by_date, app_totals, currency
+    if missing_rates:
+        print("WARNING: no exchange rate for " + ", ".join(
+            f"{v:.2f} {k}" for k, v in missing_rates.items()) + " (left out).")
+    return by_date, app_totals, PROCEEDS_CURRENCY
 
 
 def window_totals(by_date: dict[str, dict], latest: str, days: int):
@@ -253,6 +305,12 @@ def window_totals(by_date: dict[str, dict], latest: str, days: int):
             downloads += by_date[d]["downloads"]
             revenue += by_date[d]["revenue"]
     return downloads, revenue
+
+
+def window_purchases(by_date: dict[str, dict], latest: str, days: int) -> int:
+    end = datetime.fromisoformat(latest).date()
+    return sum(by_date.get((end - timedelta(days=i)).isoformat(), {}).get("purchases", 0)
+               for i in range(days))
 
 
 # --------------------------------------------------------------------------- #
@@ -568,6 +626,9 @@ def build_payload(by_date, app_totals, currency, analytics=None) -> dict:
             "revenue_7d": money(rev_7),
             "revenue_30d": money(rev_30),
             "currency": currency,
+            "purchases_day": window_purchases(by_date, latest, 1),
+            "purchases_7d": window_purchases(by_date, latest, 7),
+            "purchases_30d": window_purchases(by_date, latest, 30),
             "apps": apps,
             **chart,
             **(analytics or {}),
