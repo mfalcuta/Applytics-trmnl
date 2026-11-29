@@ -113,8 +113,9 @@ def is_app_download(product_type: str) -> bool:
     Sales-report rows carry a Product Type Identifier. We exclude:
       - in-app purchases / subscriptions  -> codes starting with "IA"
       - app updates                       -> codes starting with "7"
-    Everything else (free + paid first downloads, redownloads, universal,
-    bundles) is counted. Tune this to match how you think about downloads.
+      - redownloads                       -> codes starting with "3"
+    Everything else (free + paid first downloads, universal, bundles) is
+    counted, matching "Units" in App Store Connect. Tune this to match how you think about downloads.
     """
     pt = (product_type or "").strip().upper()
     if pt.startswith("IA"):
@@ -122,7 +123,7 @@ def is_app_download(product_type: str) -> bool:
     if pt.startswith("7"):
         return False
     if pt.startswith("3"):
-        return False   
+        return False
     return True
 
 
@@ -282,6 +283,48 @@ def money(value: float) -> str:
     return f"{value:,.2f}"
 
 
+# --------------------------------------------------------------------------- #
+# Daily downloads chart
+# --------------------------------------------------------------------------- #
+# Days shown in the chart (7 or 30 work well).
+CHART_DAYS = int(env("CHART_DAYS", "30"))
+# Chart drawing area is 300 x 100 SVG units; the template stretches it.
+CHART_W, CHART_H = 300, 100
+
+
+def nice_max(value: int) -> int:
+    """Round the chart's top up to a tidy number (5, 10, 15, 20, 25, 50, ...)."""
+    for top in (5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200, 250, 500,
+                1000, 1500, 2000, 2500, 5000, 10000):
+        if value <= top:
+            return top
+    step = 10 ** (len(str(value)) - 1)
+    return -(-value // step) * step
+
+
+def build_chart(by_date: dict[str, dict], latest: str, days: int) -> dict:
+    """Daily downloads for the last `days` days as SVG polyline points."""
+    end = datetime.fromisoformat(latest).date()
+    dates = [end - timedelta(days=i) for i in range(days - 1, -1, -1)]
+    values = [by_date.get(d.isoformat(), {}).get("downloads", 0) for d in dates]
+    top = nice_max(max(values) if values else 0)
+    step = CHART_W / max(days - 1, 1)
+    points = " ".join(
+        f"{round(i * step)},{round(CHART_H - v / top * CHART_H)}"
+        for i, v in enumerate(values)
+    )
+    mid = dates[len(dates) // 2]
+    return {
+        "chart_points": points,
+        "chart_max": top,
+        "chart_half": top // 2 if top % 2 == 0 else round(top / 2, 1),
+        "chart_start": dates[0].strftime("%b %-d"),
+        "chart_mid": mid.strftime("%b %-d"),
+        "chart_end": dates[-1].strftime("%b %-d"),
+        "chart_days": days,
+    }
+
+
 def build_payload(by_date, app_totals, currency) -> dict:
     if not by_date:
         # Brand-new app or no sales yet: push zeros so the screen still renders.
@@ -325,6 +368,8 @@ def build_payload(by_date, app_totals, currency) -> dict:
             }
         )
 
+    chart = build_chart(by_date, latest, CHART_DAYS)
+
     pretty_date = datetime.fromisoformat(latest).strftime("%b %-d, %Y")
     return {
         "merge_variables": {
@@ -338,6 +383,7 @@ def build_payload(by_date, app_totals, currency) -> dict:
             "revenue_30d": money(rev_30),
             "currency": currency,
             "apps": apps,
+            **chart,
         }
     }
 
