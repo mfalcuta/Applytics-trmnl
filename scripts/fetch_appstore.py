@@ -69,7 +69,7 @@ DRY_RUN = bool(env("DRY_RUN"))
 # Optional: scope to one or more apps by numeric Apple ID (comma-separated).
 # Unset = whole account.  e.g.  ASC_APP_ID=1234567890  or  1234567890,9876543210
 APP_FILTER = {x.strip() for x in (env("ASC_APP_ID", "") or "").split(",") if x.strip()}
-
+print(f"App filter enabled: {bool(APP_FILTER)} | IDs: {APP_FILTER}")
 
 def load_private_key() -> str:
     """Return the PEM private key from ASC_PRIVATE_KEY or ASC_PRIVATE_KEY_PATH."""
