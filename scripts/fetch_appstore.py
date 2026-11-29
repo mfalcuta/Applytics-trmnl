@@ -277,6 +277,192 @@ def fetch_rating(apple_id: str) -> tuple[float | None, int]:
 
 
 # --------------------------------------------------------------------------- #
+# App Store analytics: impressions, product page views, conversion rate
+# --------------------------------------------------------------------------- #
+# Uses Apple's Analytics Reports API. Apple has to be asked once, with an
+# Admin key, to start generating these reports for your app (run the workflow
+# manually with "Set up analytics" ticked). After that the normal Sales key
+# can read them. If anything here fails, the screen still gets downloads.
+ANALYTICS_REQUEST_ID = env("ASC_ANALYTICS_REQUEST_ID")
+ADMIN_KEY_ID = env("ASC_ADMIN_KEY_ID")
+SETUP_ANALYTICS = (env("SETUP_ANALYTICS", "") or "").lower() == "true"
+ANALYTICS_DAYS = 30
+ENGAGEMENT_REPORT = "App Store Discovery and Engagement Standard"
+DOWNLOADS_REPORT = "App Store Downloads Standard"
+
+
+def token_for(key_id: str, private_key: str) -> str:
+    now = int(time.time())
+    return jwt.encode(
+        {"iss": ISSUER_ID, "iat": now, "exp": now + 19 * 60, "aud": "appstoreconnect-v1"},
+        private_key, algorithm="ES256", headers={"alg": "ES256", "kid": key_id, "typ": "JWT"},
+    )
+
+
+def asc_get_all(token: str, url: str, params: dict | None = None) -> list[dict]:
+    """GET a paginated App Store Connect list, following links.next."""
+    items: list[dict] = []
+    while url:
+        resp = requests.get(url, params=params, timeout=60,
+                            headers={"Authorization": f"Bearer {token}"})
+        if not resp.ok:
+            raise RuntimeError(f"GET {url} -> {resp.status_code}: {resp.text[:300]}")
+        body = resp.json()
+        items.extend(body.get("data", []))
+        url = (body.get("links") or {}).get("next")
+        params = None  # the next link already carries the query
+    return items
+
+
+def find_ongoing_request(token: str, app_id: str) -> str | None:
+    reqs = asc_get_all(token, f"{ASC_BASE}/v1/apps/{app_id}/analyticsReportRequests",
+                       {"filter[accessType]": "ONGOING"})
+    for r in reqs:
+        if not (r.get("attributes") or {}).get("stoppedDueToInactivity"):
+            return r["id"]
+    return None
+
+
+def setup_analytics(app_id: str) -> str:
+    """One-time: ask Apple to start generating analytics reports (Admin key)."""
+    admin_pem = (os.environ.get("ASC_ADMIN_PRIVATE_KEY") or "").replace("\\n", "\n")
+    if not (ADMIN_KEY_ID and admin_pem):
+        sys.exit("ERROR: analytics setup needs the ASC_ADMIN_KEY_ID and "
+                 "ASC_ADMIN_PRIVATE_KEY secrets (a temporary Admin key).")
+    token = token_for(ADMIN_KEY_ID, admin_pem)
+    request_id = find_ongoing_request(token, app_id)
+    if not request_id:
+        resp = requests.post(
+            f"{ASC_BASE}/v1/analyticsReportRequests", timeout=60,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"data": {
+                "type": "analyticsReportRequests",
+                "attributes": {"accessType": "ONGOING"},
+                "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
+            }},
+        )
+        if not resp.ok:
+            sys.exit(f"ERROR: creating the analytics request failed -> "
+                     f"{resp.status_code}\n{resp.text[:400]}")
+        request_id = resp.json()["data"]["id"]
+        print("Analytics report request created. Apple needs 1-2 days to "
+              "generate the first reports.")
+    print("\n" + "=" * 60)
+    print("ANALYTICS SET UP. Add this as a repository secret:")
+    print(f"  Name:  ASC_ANALYTICS_REQUEST_ID\n  Value: {request_id}")
+    print("Then delete the ASC_ADMIN_* secrets and revoke the Admin key.")
+    print("=" * 60 + "\n")
+    return request_id
+
+
+def read_report_rows(token: str, report_id: str, since: str) -> dict[str, list[dict]]:
+    """
+    Rows of a daily analytics report, grouped by their Date column.
+    A newer instance replaces an older one for the same Date (Apple's rule),
+    so we apply instances oldest -> newest and overwrite per date.
+    """
+    instances = asc_get_all(token, f"{ASC_BASE}/v1/analyticsReports/{report_id}/instances",
+                            {"filter[granularity]": "DAILY", "limit": 200})
+    instances = [i for i in instances
+                 if (i.get("attributes") or {}).get("processingDate", "") >= since]
+    instances.sort(key=lambda i: i["attributes"]["processingDate"])
+    by_date: dict[str, list[dict]] = {}
+    for inst in instances:
+        rows: list[dict] = []
+        segments = asc_get_all(token, f"{ASC_BASE}/v1/analyticsReportInstances/{inst['id']}/segments")
+        for seg in segments:
+            url = (seg.get("attributes") or {}).get("url")
+            if not url:
+                continue
+            raw = requests.get(url, timeout=120)  # pre-signed URL, no auth header
+            raw.raise_for_status()
+            data = raw.content
+            if data[:2] == b"\x1f\x8b":
+                data = gzip.decompress(data)
+            text = data.decode("utf-8", errors="replace")
+            delim = "\t" if "\t" in text.split("\n", 1)[0] else ","
+            rows.extend(csv.DictReader(io.StringIO(text), delimiter=delim))
+        fresh: dict[str, list[dict]] = defaultdict(list)
+        for row in rows:
+            fresh[(row.get("Date") or "").strip()].append(row)
+        by_date.update(fresh)  # newer processing date wins for each Date
+    return by_date
+
+
+def collect_analytics(app_id: str, request_id: str | None) -> dict:
+    """Impressions, product page views and conversion rate over ~30 days."""
+    token = generate_token(load_private_key())
+    if not request_id:
+        request_id = find_ongoing_request(token, app_id)
+    if not request_id:
+        print("Analytics: not set up yet (run the workflow with 'Set up analytics').")
+        return {}
+    reports = asc_get_all(token, f"{ASC_BASE}/v1/analyticsReportRequests/{request_id}/reports")
+    by_name = {(r.get("attributes") or {}).get("name") or "": r["id"] for r in reports}
+
+    def pick(wanted: str, must_contain: str) -> str | None:
+        if wanted in by_name:
+            return by_name[wanted]
+        for name, rid in by_name.items():  # tolerate small naming differences
+            if must_contain in name.lower() and name.lower().endswith("standard"):
+                return rid
+        return None
+
+    engagement_id = pick(ENGAGEMENT_REPORT, "discovery and engagement")
+    downloads_id = pick(DOWNLOADS_REPORT, "downloads")
+    if not (engagement_id and downloads_id):
+        print("Analytics: reports not generated yet (Apple takes 1-2 days). "
+              f"Available: {sorted(by_name)[:10]}")
+        return {}
+
+    since = (datetime.now(timezone.utc).date() - timedelta(days=ANALYTICS_DAYS + 5)).isoformat()
+    engagement = read_report_rows(token, engagement_id, since)
+    downloads = read_report_rows(token, downloads_id, since)
+
+    dates = sorted(d for d in set(engagement) & set(downloads) if d)
+    if not dates:
+        print("Analytics: no rows yet.")
+        return {}
+    last = datetime.fromisoformat(dates[-1]).date()
+    window = {(last - timedelta(days=i)).isoformat() for i in range(ANALYTICS_DAYS)}
+
+    impressions = unique_impressions = page_views = 0
+    for d in window:
+        for row in engagement.get(d, []):
+            if app_id and (row.get("App Apple Identifier") or "").strip() != app_id:
+                continue
+            event = (row.get("Event") or "").strip().lower()
+            if event not in ("impression", "page view"):
+                continue
+            counts, uniques = to_int(row.get("Counts")), to_int(row.get("Unique Counts"))
+            # App Store Connect's "Impressions" include product page views.
+            impressions += counts
+            unique_impressions += uniques
+            if event == "page view" and (row.get("Page Type") or "").strip().lower() == "product page":
+                page_views += counts
+
+    total_downloads = 0
+    for d in window:
+        for row in downloads.get(d, []):
+            if app_id and (row.get("App Apple Identifier") or "").strip() != app_id:
+                continue
+            kind = (row.get("Download Type") or "").strip().lower()
+            if kind in ("first-time download", "redownload"):
+                total_downloads += to_int(row.get("Counts"))
+
+    conversion = (total_downloads / unique_impressions * 100) if unique_impressions else 0.0
+    print(f"Analytics {min(window)}..{max(window)}: impressions={impressions} "
+          f"unique={unique_impressions} page_views={page_views} "
+          f"downloads={total_downloads} conversion={conversion:.1f}%")
+    return {
+        "impressions_30d": impressions,
+        "page_views_30d": page_views,
+        "conversion_30d": f"{conversion:.1f}%",
+        "analytics_until": last.strftime("%b %-d"),
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Payload + push
 # --------------------------------------------------------------------------- #
 def money(value: float) -> str:
@@ -325,7 +511,7 @@ def build_chart(by_date: dict[str, dict], latest: str, days: int) -> dict:
     }
 
 
-def build_payload(by_date, app_totals, currency) -> dict:
+def build_payload(by_date, app_totals, currency, analytics=None) -> dict:
     if not by_date:
         # Brand-new app or no sales yet: push zeros so the screen still renders.
         return {
@@ -384,6 +570,7 @@ def build_payload(by_date, app_totals, currency) -> dict:
             "currency": currency,
             "apps": apps,
             **chart,
+            **(analytics or {}),
         }
     }
 
@@ -427,7 +614,21 @@ def main() -> None:
     private_key = load_private_key()
     token = generate_token(private_key)
     by_date, app_totals, currency = collect(token)
-    payload = trim_to_size(build_payload(by_date, app_totals, currency))
+
+    analytics = {}
+    app_id = sorted(APP_FILTER)[0] if APP_FILTER else ""
+    request_id = ANALYTICS_REQUEST_ID
+    if SETUP_ANALYTICS:
+        if not app_id:
+            sys.exit("ERROR: analytics needs the ASC_APP_ID secret (your app's Apple ID).")
+        request_id = setup_analytics(app_id)
+    if app_id:
+        try:
+            analytics = collect_analytics(app_id, request_id)
+        except Exception as exc:  # never let analytics break the download stats
+            print(f"Analytics skipped: {exc}")
+
+    payload = trim_to_size(build_payload(by_date, app_totals, currency, analytics))
     push(payload)
 
 
