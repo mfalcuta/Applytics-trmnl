@@ -52,6 +52,10 @@ data class LineSeries(
     val values: List<Double?>,
     val rightAxis: Boolean = false,
     val dashed: Boolean = false,
+    /** Fill the area under the line (light tint), like the Mac app. */
+    val fill: Boolean = false,
+    /** Draw a smooth curve instead of straight segments. */
+    val smooth: Boolean = false,
 )
 
 /** Rounds up to a tidy axis top (1, 2, 2.5, 5 × 10ⁿ). */
@@ -204,22 +208,42 @@ fun DayChart(
             }
         }
 
-        // Lines
+        // Lines (optionally smooth, optionally with a filled area underneath)
         for (line in lines) {
-            val path = Path()
-            var started = false
+            fun y(v: Double) = if (line.rightAxis) yRight(v) else yLeft(v)
+            // Split into runs of consecutive days that have a value.
+            val runs = mutableListOf<MutableList<Offset>>()
+            var current: MutableList<Offset>? = null
             line.values.forEachIndexed { i, v ->
-                if (v == null) { started = false; return@forEachIndexed }
-                val x = left + i * slot + slot / 2
-                val y = if (line.rightAxis) yRight(v) else yLeft(v)
-                if (!started) { path.moveTo(x, y); started = true } else path.lineTo(x, y)
+                if (v == null) { current = null; return@forEachIndexed }
+                val pt = Offset(left + i * slot + slot / 2, y(v))
+                val run = current ?: mutableListOf<Offset>().also { runs += it; current = it }
+                run += pt
             }
-            drawPath(path, line.color, style = Stroke(
-                width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round,
-                pathEffect = if (line.dashed) PathEffect.dashPathEffect(floatArrayOf(10f, 7f)) else null))
-            if (n <= 14) line.values.forEachIndexed { i, v ->
-                if (v != null) drawCircle(line.color, 2.6.dp.toPx(),
-                    Offset(left + i * slot + slot / 2, if (line.rightAxis) yRight(v) else yLeft(v)))
+            for (run in runs) {
+                fun Path.traceRun() {
+                    for (i in 1 until run.size) {
+                        if (line.smooth) {
+                            val mx = (run[i - 1].x + run[i].x) / 2
+                            cubicTo(mx, run[i - 1].y, mx, run[i].y, run[i].x, run[i].y)
+                        } else lineTo(run[i].x, run[i].y)
+                    }
+                }
+                val curve = Path().apply { moveTo(run[0].x, run[0].y); traceRun() }
+                if (line.fill && run.size > 1) {
+                    val area = Path().apply {
+                        moveTo(run[0].x, bottom)
+                        lineTo(run[0].x, run[0].y)
+                        traceRun()
+                        lineTo(run.last().x, bottom)
+                        close()
+                    }
+                    drawPath(area, line.color.copy(alpha = 0.18f))
+                }
+                drawPath(curve, line.color, style = Stroke(
+                    width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round,
+                    pathEffect = if (line.dashed) PathEffect.dashPathEffect(floatArrayOf(10f, 7f)) else null))
+                if (n <= 14) for (pt in run) drawCircle(line.color, 2.6.dp.toPx(), pt)
             }
         }
 
