@@ -60,7 +60,9 @@ WEBHOOK_URL = env("TRMNL_WEBHOOK_URL")
 STOREFRONT = env("ASC_STOREFRONT", "us")
 # How many days back to pull. 35 safely covers a 30-day window plus the
 # 1-2 day report-availability lag at the recent end.
-DAYS_BACK = int(env("DAYS_BACK", "35"))
+# 65 days covers the last 30 days plus the 30 before them (for the ▲/▼ change)
+# and the 1-2 day report lag.
+DAYS_BACK = int(env("DAYS_BACK", "65"))
 # Max apps to include in the per-app list (keeps payload under TRMNL's 2 KB).
 TOP_APPS = int(env("TOP_APPS", "6"))
 # Optional pinned report version, e.g. "1_1". Leave unset to let Apple default.
@@ -184,15 +186,12 @@ def to_int(value: str) -> int:
         return 0
 
 
-# In-app purchase product IDs whose proceeds count as revenue (comma-separated).
-# In Sales reports an in-app purchase row carries the purchase's own Apple ID,
-# not the app's, so ASC_APP_ID alone would drop every purchase. Matching on the
-# product ID (the report's SKU column) fixes that. Empty = all proceeds of the
-# filtered app(s), as before.
+# Optional: only count these in-app purchases (product IDs, comma-separated).
+# Empty (recommended) = every in-app purchase of the app(s), found automatically.
 IAP_PRODUCTS = {x.strip() for x in (env("ASC_IAP_PRODUCTS", "") or "").split(",") if x.strip()}
 # Proceeds arrive in each storefront's currency (EUR, USD, GBP, ...). They're
 # converted to this one currency with the European Central Bank's daily rates.
-PROCEEDS_CURRENCY = (env("PROCEEDS_CURRENCY", "EUR") or "EUR").strip().upper()
+PROCEEDS_CURRENCY = (env("PROCEEDS_CURRENCY", "USD") or "USD").strip().upper()
 RATES_URL = "https://api.frankfurter.dev/v1/latest"
 
 
@@ -219,33 +218,61 @@ def convert(amount: float, cur: str, rates: dict[str, float]) -> float | None:
     return amount / rates[cur] * rates[PROCEEDS_CURRENCY]
 
 
+def is_iap(product_type: str) -> bool:
+    return (product_type or "").strip().upper().startswith("IA")
+
+
 def collect(token: str):
     """
     Pull DAYS_BACK daily reports and build:
       by_date[date] = {"downloads": int, "revenue": float, "purchases": int}
       apps[apple_id] = {"name", "downloads", "revenue"}  (30-day totals)
       currency: PROCEEDS_CURRENCY
+
+    Proceeds are matched to apps automatically: an in-app purchase row names
+    its app in "Parent Identifier" (the app's SKU), so each purchase counts
+    for the app it belongs to. ASC_IAP_PRODUCTS can still narrow this down.
     """
+    today = datetime.now(timezone.utc).date()
+    reports: dict[int, tuple[str, list[dict]]] = {}
+    # day 1 = yesterday (today's report never exists yet)
+    for offset in range(1, DAYS_BACK + 1):
+        date_str = (today - timedelta(days=offset)).isoformat()
+        rows = fetch_daily_report(token, date_str)
+        if rows is not None:
+            reports[offset] = (date_str, rows)
+
+    # App SKU -> app Apple ID, learned from the app's own rows.
+    sku_to_app: dict[str, str] = {}
+    for _, rows in reports.values():
+        for row in rows:
+            if is_iap(row.get("Product Type Identifier", "")):
+                continue
+            app_id = (row.get("Apple Identifier") or "").strip()
+            sku = (row.get("SKU") or "").strip()
+            if app_id and sku:
+                sku_to_app[sku] = app_id
+
+    def owner_app(row: dict) -> str:
+        """Apple ID of the app a row belongs to (purchases -> their parent app)."""
+        if is_iap(row.get("Product Type Identifier", "")):
+            parent = (row.get("Parent Identifier") or "").strip()
+            return sku_to_app.get(parent, f"sku:{parent}")
+        return (row.get("Apple Identifier") or "").strip()
+
     by_date: dict[str, dict] = {}
     app_totals: dict[str, dict] = defaultdict(
         lambda: {"name": "", "downloads": 0, "revenue": 0.0}
     )
+    products: dict[str, dict] = defaultdict(lambda: {"name": "", "sold": 0, "revenue": 0.0})
     rates = fetch_rates()
     missing_rates: dict[str, float] = defaultdict(float)
-    main_app = sorted(APP_FILTER)[0] if APP_FILTER else ""
 
-    today = datetime.now(timezone.utc).date()
-    # day 1 = yesterday (today's report never exists yet)
-    for offset in range(1, DAYS_BACK + 1):
-        day = today - timedelta(days=offset)
-        date_str = day.isoformat()
-        rows = fetch_daily_report(token, date_str)
-        if rows is None:
-            continue
-
+    for offset, (date_str, rows) in sorted(reports.items()):
         day_downloads = 0
         day_revenue = 0.0
         day_purchases = 0
+        day_redownloads = 0
         within_30 = offset <= 30
 
         for row in rows:
@@ -258,27 +285,34 @@ def collect(token: str):
             apple_id = (row.get("Apple Identifier") or "").strip()
             sku = (row.get("SKU") or "").strip()
             title = (row.get("Title") or "").strip()
+            app_id = owner_app(row)
 
-            # --- Proceeds -------------------------------------------------
-            if IAP_PRODUCTS:
-                counts_revenue = sku in IAP_PRODUCTS
-            else:
-                counts_revenue = not APP_FILTER or apple_id in APP_FILTER
-            if counts_revenue and proceeds:
+            if APP_FILTER and app_id not in APP_FILTER:
+                continue  # scoped to specific app(s) via ASC_APP_ID
+            if IAP_PRODUCTS and is_iap(product_type) and sku not in IAP_PRODUCTS:
+                continue  # optional: only the listed in-app purchases
+
+            # --- Proceeds (paid app sales + in-app purchases) -------------
+            if proceeds:
                 value = convert(proceeds, cur, rates)
                 if value is None:
                     missing_rates[cur] += proceeds
                 else:
                     day_revenue += value
                     if within_30:
-                        app_totals[main_app or apple_id]["revenue"] += value
-            if counts_revenue and IAP_PRODUCTS:
+                        app_totals[app_id]["revenue"] += value
+                        if is_iap(product_type):
+                            products[sku]["revenue"] += value
+            if is_iap(product_type):
                 day_purchases += units
+                if within_30:
+                    products[sku]["sold"] += units
+                    products[sku]["name"] = products[sku]["name"] or title or sku
 
             # --- Downloads ------------------------------------------------
-            if APP_FILTER and apple_id not in APP_FILTER:
-                continue  # scoped to specific app(s) via ASC_APP_ID
-            if is_app_download(product_type):
+            if not is_iap(product_type) and product_type.strip().startswith("3"):
+                day_redownloads += units
+            if not is_iap(product_type) and is_app_download(product_type):
                 day_downloads += units
                 if within_30 and apple_id:
                     a = app_totals[apple_id]
@@ -287,11 +321,19 @@ def collect(token: str):
                     a["downloads"] += units
 
         by_date[date_str] = {"downloads": day_downloads, "revenue": day_revenue,
+                             "redownloads": day_redownloads,
                              "purchases": day_purchases}
 
     if missing_rates:
         print("WARNING: no exchange rate for " + ", ".join(
             f"{v:.2f} {k}" for k, v in missing_rates.items()) + " (left out).")
+    if products:
+        print("In-app purchases (30 days):")
+        for sku, p in sorted(products.items(), key=lambda kv: -kv[1]["revenue"]):
+            print(f"  {sku}: {p['sold']} sold, {p['revenue']:.2f} {PROCEEDS_CURRENCY}")
+    for app_id, a in app_totals.items():
+        if app_id.startswith("sku:") and not a["name"]:
+            a["name"] = app_id[4:]  # purchases of an app with no downloads this month
     return by_date, app_totals, PROCEEDS_CURRENCY
 
 
@@ -485,6 +527,7 @@ def collect_analytics(app_id: str, request_id: str | None) -> dict:
     window = {(last - timedelta(days=i)).isoformat() for i in range(ANALYTICS_DAYS)}
 
     impressions = unique_impressions = page_views = 0
+    daily_impressions: dict[str, int] = {}
     for d in window:
         for row in engagement.get(d, []):
             if app_id and (row.get("App Apple Identifier") or "").strip() != app_id:
@@ -495,6 +538,7 @@ def collect_analytics(app_id: str, request_id: str | None) -> dict:
             counts, uniques = to_int(row.get("Counts")), to_int(row.get("Unique Counts"))
             # App Store Connect's "Impressions" include product page views.
             impressions += counts
+            daily_impressions[d] = daily_impressions.get(d, 0) + counts
             unique_impressions += uniques
             if event == "page view" and (row.get("Page Type") or "").strip().lower() == "product page":
                 page_views += counts
@@ -505,7 +549,7 @@ def collect_analytics(app_id: str, request_id: str | None) -> dict:
             if app_id and (row.get("App Apple Identifier") or "").strip() != app_id:
                 continue
             kind = (row.get("Download Type") or "").strip().lower()
-            if kind in ("first-time download", "redownload"):
+            if kind == "first-time download":  # re-downloads are ignored everywhere
                 total_downloads += to_int(row.get("Counts"))
 
     conversion = (total_downloads / unique_impressions * 100) if unique_impressions else 0.0
@@ -517,6 +561,7 @@ def collect_analytics(app_id: str, request_id: str | None) -> dict:
         "page_views_30d": page_views,
         "conversion_30d": f"{conversion:.1f}%",
         "analytics_until": last.strftime("%b %-d"),
+        "_impressions_daily": daily_impressions,  # for the chart; not sent as-is
     }
 
 
@@ -531,7 +576,7 @@ def money(value: float) -> str:
 # Daily downloads chart
 # --------------------------------------------------------------------------- #
 # Days shown in the chart (7 or 30 work well).
-CHART_DAYS = int(env("CHART_DAYS", "30"))
+CHART_DAYS = int(env("CHART_DAYS", "15"))
 # Chart drawing area is 300 x 100 SVG units; the template stretches it.
 CHART_W, CHART_H = 300, 100
 
@@ -546,27 +591,80 @@ def nice_max(value: int) -> int:
     return -(-value // step) * step
 
 
-def build_chart(by_date: dict[str, dict], latest: str, days: int) -> dict:
-    """Daily downloads for the last `days` days as SVG polyline points."""
+def build_chart(by_date: dict[str, dict], latest: str, days: int,
+                impressions: dict[str, int] | None = None) -> dict:
+    """
+    Stacked daily bars as SVG path data in a 600 x 100 box: first-time
+    downloads at the bottom (chart_new), re-downloads on top (chart_re).
+    Impressions are a line on their own scale (right axis), drawn for the
+    days that have analytics data.
+    """
     end = datetime.fromisoformat(latest).date()
     dates = [end - timedelta(days=i) for i in range(days - 1, -1, -1)]
-    values = [by_date.get(d.isoformat(), {}).get("downloads", 0) for d in dates]
-    top = nice_max(max(values) if values else 0)
-    step = CHART_W / max(days - 1, 1)
-    points = " ".join(
-        f"{round(i * step)},{round(CHART_H - v / top * CHART_H)}"
-        for i, v in enumerate(values)
-    )
-    mid = dates[len(dates) // 2]
+    new = [by_date.get(d.isoformat(), {}).get("downloads", 0) for d in dates]
+    re_ = [by_date.get(d.isoformat(), {}).get("redownloads", 0) for d in dates]
+    sold = [max(by_date.get(d.isoformat(), {}).get("purchases", 0), 0) for d in dates]
+    top = nice_max(max([a + b for a, b in zip(new, re_)] + sold + [0]))
+    w, h = 600, 100
+    slot = w / days
+    # Two bars per day: downloads (stacked) on the left, purchases on the right.
+    bar = round(slot * 0.38, 1)
+    gap = round(slot * 0.06, 1)
+    left = round((slot - 2 * bar - gap) / 2, 1)
+    path_new, path_re, path_sold = [], [], []
+    for i, (n, r, p) in enumerate(zip(new, re_, sold)):
+        x = round(i * slot + left, 1)
+        y_new = round(h - n / top * h, 1)
+        y_top = round(h - (n + r) / top * h, 1)
+        if n > 0:
+            path_new.append(f"M{x} {h}V{y_new}h{bar}V{h}Z")
+        if r > 0:
+            path_re.append(f"M{x} {y_new}V{y_top}h{bar}V{y_new}Z")
+        if p > 0:
+            xs = round(x + bar + gap, 1)
+            path_sold.append(f"M{xs} {h}V{round(h - p / top * h, 1)}h{bar}V{h}Z")
+    best = max(range(days), key=lambda i: new[i]) if any(new) else None
+
+    # Impressions line (right axis), centred on each day's bar.
+    imp_points, imp_top = "", 0
+    imp = impressions or {}
+    imp_values = [(i, imp.get(d.isoformat())) for i, d in enumerate(dates)]
+    imp_values = [(i, v) for i, v in imp_values if v is not None]
+    if imp_values:
+        imp_top = nice_max(max(v for _, v in imp_values))
+        imp_points = " ".join(
+            f"{round(i * slot + slot / 2, 1)},{round(h - v / imp_top * h, 1)}" for i, v in imp_values)
     return {
-        "chart_points": points,
+        "chart_imp": imp_points,
+        "chart_imp_max": f"{imp_top:,}",
+        "chart_imp_half": f"{imp_top // 2:,}",
+        "chart_new": "".join(path_new),
+        "chart_re": "".join(path_re),
+        "chart_sold": "".join(path_sold),
         "chart_max": top,
         "chart_half": top // 2 if top % 2 == 0 else round(top / 2, 1),
         "chart_start": dates[0].strftime("%b %-d"),
-        "chart_mid": mid.strftime("%b %-d"),
+        "chart_mid": dates[len(dates) // 2].strftime("%b %-d"),
         "chart_end": dates[-1].strftime("%b %-d"),
         "chart_days": days,
+        "chart_best": f"Best day: {dates[best].strftime('%b %-d')} · {new[best]}" if best is not None else "",
     }
+
+
+def change(now: float, before: float) -> str:
+    """'▲ 12%' / '▼ 5%' compared with the previous period ('' when unknown)."""
+    if before <= 0:
+        return ""
+    pct = (now - before) / before * 100
+    if abs(pct) < 0.5:
+        return "= 0%"
+    return f"{'▲' if pct > 0 else '▼'} {abs(pct):.0f}%"
+
+
+def window_field(by_date: dict[str, dict], end_date: str, days: int, field: str) -> float:
+    end = datetime.fromisoformat(end_date).date()
+    return sum(by_date.get((end - timedelta(days=i)).isoformat(), {}).get(field, 0)
+               for i in range(days))
 
 
 def build_payload(by_date, app_totals, currency, analytics=None) -> dict:
@@ -612,7 +710,18 @@ def build_payload(by_date, app_totals, currency, analytics=None) -> dict:
             }
         )
 
-    chart = build_chart(by_date, latest, CHART_DAYS)
+    analytics = dict(analytics or {})
+    impressions_daily = analytics.pop("_impressions_daily", {})
+    chart = build_chart(by_date, latest, CHART_DAYS, impressions_daily)
+
+    # Change vs the previous period of the same length.
+    def prev_end(days: int) -> str:
+        return (datetime.fromisoformat(latest).date() - timedelta(days=days)).isoformat()
+    changes = {
+        f"change_{label}": change(window_field(by_date, latest, n, "downloads"),
+                                  window_field(by_date, prev_end(n), n, "downloads"))
+        for label, n in (("day", 1), ("7d", 7), ("30d", 30))
+    }
 
     pretty_date = datetime.fromisoformat(latest).strftime("%b %-d, %Y")
     return {
@@ -629,15 +738,19 @@ def build_payload(by_date, app_totals, currency, analytics=None) -> dict:
             "purchases_day": window_purchases(by_date, latest, 1),
             "purchases_7d": window_purchases(by_date, latest, 7),
             "purchases_30d": window_purchases(by_date, latest, 30),
+            "redownloads_day": int(window_field(by_date, latest, 1, "redownloads")),
+            "redownloads_7d": int(window_field(by_date, latest, 7, "redownloads")),
+            "redownloads_30d": int(window_field(by_date, latest, 30, "redownloads")),
             "apps": apps,
+            **changes,
             **chart,
             **(analytics or {}),
         }
     }
 
 
-def trim_to_size(payload: dict, limit: int = 2000) -> dict:
-    """Drop trailing apps until the JSON fits TRMNL's free-tier 2 KB limit."""
+def trim_to_size(payload: dict, limit: int = 4800) -> dict:
+    """Drop trailing apps until the JSON fits TRMNL's 5 kB webhook limit."""
     apps = payload["merge_variables"]["apps"]
     while apps and len(json.dumps(payload)) > limit:
         apps.pop()
