@@ -92,6 +92,8 @@ fun DayChart(
     dates: List<String>,
     groups: List<List<BarPart>> = emptyList(),
     lines: List<LineSeries> = emptyList(),
+    /** Stacked smooth areas ("waves"), first part at the bottom. */
+    areas: List<BarPart> = emptyList(),
     selected: Int?,
     onSelect: (Int?) -> Unit,
     height: Dp = 190.dp,
@@ -132,7 +134,10 @@ fun DayChart(
         val slot = plotW / n
 
         // Scales
-        val stackMax = (0 until n).maxOfOrNull { i -> groups.maxOfOrNull { g -> g.sumOf { it.values.getOrElse(i) { 0.0 } } } ?: 0.0 } ?: 0.0
+        val stackMax = (0 until n).maxOfOrNull { i ->
+            max(groups.maxOfOrNull { g -> g.sumOf { it.values.getOrElse(i) { 0.0 } } } ?: 0.0,
+                areas.sumOf { it.values.getOrElse(i) { 0.0 } })
+        } ?: 0.0
         val leftLineMax = lines.filter { !it.rightAxis }.flatMap { it.values }.filterNotNull().maxOrNull() ?: 0.0
         val leftTop = niceTop(max(stackMax, leftLineMax))
         val rightTop = niceTop(lines.filter { it.rightAxis }.flatMap { it.values }.filterNotNull().maxOrNull() ?: 0.0)
@@ -157,6 +162,27 @@ fun DayChart(
         // Selected day
         selected?.takeIf { it in 0 until n }?.let { i ->
             drawRect(highlight.copy(alpha = 0.12f), Offset(left + i * slot, top), Size(slot, plotH))
+        }
+
+        // Waves: stacked smooth areas. Each layer is filled from the bottom up to
+        // its running total, top layer first, so lower layers paint over it.
+        if (areas.isNotEmpty()) {
+            for (k in areas.indices.reversed()) {
+                val totals = (0 until n).map { i -> (0..k).sumOf { areas[it].values.getOrElse(i) { 0.0 } } }
+                val xs = (0 until n).map { left + it * slot + slot / 2 }
+                val ys = totals.map { yLeft(it) }
+                val path = Path().apply {
+                    moveTo(xs[0], bottom)
+                    lineTo(xs[0], ys[0])
+                    for (i in 1 until n) {
+                        val mx = (xs[i - 1] + xs[i]) / 2
+                        cubicTo(mx, ys[i - 1], mx, ys[i], xs[i], ys[i])
+                    }
+                    lineTo(xs[n - 1], bottom)
+                    close()
+                }
+                drawPath(path, areas[k].color)
+            }
         }
 
         // Bars
