@@ -182,8 +182,8 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
                     listOf("Impressions" to Purple, "Page views (right axis)" to Orange),
                 ) {
                     DayChart(adates, lines = listOf(
-                        LineSeries("Impressions", Purple, pts.map { it.impressions.toDouble() }),
-                        LineSeries("Page views", Orange, pts.map { it.pageViews.toDouble() }, rightAxis = true, dashed = true),
+                        LineSeries("Impressions", Purple, pts.map { it.impressions.toDouble() }, fill = true, smooth = true),
+                        LineSeries("Page views", Orange, pts.map { it.pageViews.toDouble() }, rightAxis = true, dashed = true, smooth = true),
                     ), selected = sel(adates), onSelect = pick(adates))
                 }
 
