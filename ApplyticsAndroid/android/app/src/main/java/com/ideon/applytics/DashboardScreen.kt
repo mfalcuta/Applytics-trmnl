@@ -141,10 +141,10 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
                 sel(dates)?.let { i -> daily[i].second.let { "${Day.pretty(dates[i], "EEE, MMM d")}: ${it.downloads} first-time + ${it.redownloads} re-downloads" } },
                 listOf("First-time" to Blue, "Re-downloads" to BlueLight),
             ) {
-                DayChart(dates, groups = listOf(listOf(
+                DayChart(dates, areas = listOf(
                     BarPart("First-time", Blue, daily.map { it.second.downloads.toDouble() }),
                     BarPart("Re-downloads", BlueLight, daily.map { it.second.redownloads.toDouble() }),
-                )), selected = sel(dates), onSelect = pick(dates))
+                ), selected = sel(dates), onSelect = pick(dates))
             }
 
             // ---- proceeds + purchases
