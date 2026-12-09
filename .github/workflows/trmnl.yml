@@ -40,10 +40,10 @@ jobs:
           ASC_ADMIN_KEY_ID: ${{ secrets.ASC_ADMIN_KEY_ID }}            # only for the one-time setup
           ASC_ADMIN_PRIVATE_KEY: ${{ secrets.ASC_ADMIN_PRIVATE_KEY }}  # only for the one-time setup
           SETUP_ANALYTICS: ${{ inputs.setup_analytics }}
-          # Proceeds: only these in-app purchases (product IDs), shown in EUR.
-          ASC_IAP_PRODUCTS: >-
-            com.ideonteam.abcforkidsfree.fullversion3,com.ideonteam.abcforkidsfree.full.de,com.ideonteam.abcforkidsfree.full.es,com.ideonteam.abcforkidsfree.full.fr,com.ideonteam.abcforkidsfree.full.it,com.ideonteam.abcforkidsfree.full.nl,com.ideonteam.abcforkidsfree.full.pt,com.ideonteam.abcforkidsfree.full.ro,com.ideonteam.abcforkidsfree.full.ru
-          PROCEEDS_CURRENCY: EUR
+          # Proceeds: every in-app purchase of the app, matched automatically.
+          # To count only some, list their product IDs here (comma-separated).
+          ASC_IAP_PRODUCTS: ""
+          PROCEEDS_CURRENCY: USD
           # Optional overrides:
           # ASC_STOREFRONT: us
           # TOP_APPS: "6"
