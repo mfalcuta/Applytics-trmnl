@@ -114,20 +114,28 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
             val d1 = data.window(app, 1); val d7 = data.window(app, 7); val d30 = data.window(app, 30)
             val an = vm.visibleAnalytics
 
-            // ---- numbers
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Tile("${d1.downloads} + ${d1.redownloads}", "Downloads · ${Day.pretty(data.latestDate)}", Modifier.weight(1f), big = true)
-                Tile("${d7.downloads} + ${d7.redownloads}", "Last 7 days", Modifier.weight(1f))
-                Tile("${d30.downloads} + ${d30.redownloads}", "Last 30 days", Modifier.weight(1f))
-            }
-            Text("First-time + re-downloads", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Tile(money(data.currency, d30.proceeds), "Proceeds · 30d" + if (d30.sold != 0) " · ${d30.sold} sold" else "", Modifier.weight(1f))
-                Tile(if (an != null) String.format(Locale.US, "%.1f%%", an.conversion30) else "–", "Conversion · 30d", Modifier.weight(1f))
-            }
-            if (an != null) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Tile("%,d".format(an.impressions30), "Impressions · 30d", Modifier.weight(1f))
-                Tile("%,d".format(an.pageViews30), "Page views · 30d", Modifier.weight(1f))
+            // ---- numbers: 4 rows × 3 columns, like the Mac app's panel
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row {
+                    Stat("${d1.downloads}", "Downloads · ${Day.pretty(data.latestDate)}", big = true)
+                    Stat("${d7.downloads}", "Last 7 days")
+                    Stat("${d30.downloads}", "Last 30 days")
+                }
+                Row {
+                    Stat("${d1.redownloads}", "Re-downloads · ${Day.pretty(data.latestDate)}")
+                    Stat("${d7.redownloads}", "Re-downloads · 7 days")
+                    Stat("${d30.redownloads}", "Re-downloads · 30 days")
+                }
+                if (an != null) Row {
+                    Stat("${an.impressions30}", "Impressions · 30d")
+                    Stat("${an.pageViews30}", "Page views · 30d")
+                    Stat(String.format(Locale.US, "%.1f%%", an.conversion30), "Conversion · to ${Day.pretty(an.until)}")
+                }
+                Row {
+                    Stat(money(data.currency, d1.proceeds), "Proceeds · day" + sold(d1.sold), small = true)
+                    Stat(money(data.currency, d7.proceeds), "Proceeds · 7d" + sold(d7.sold), small = true)
+                    Stat(money(data.currency, d30.proceeds), "Proceeds · 30d" + sold(d30.sold), small = true)
+                }
             }
 
             // ---- downloads chart
@@ -229,6 +237,26 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
             )
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+private fun sold(n: Int) = if (n != 0) " · $n sold" else ""
+
+/** A number with a small label under it; three share a row equally. */
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.Stat(
+    value: String, label: String, big: Boolean = false, small: Boolean = false,
+) {
+    Column(Modifier.weight(1f).padding(end = 6.dp)) {
+        Text(
+            value,
+            fontSize = when { big -> 30.sp; small -> 18.sp; else -> 26.sp },
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+        )
+        Text(label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, lineHeight = 13.sp)
     }
 }
 
