@@ -2,10 +2,10 @@ name: Applytics
 
 on:
   schedule:
-    # Times are UTC. Apple's prior-day report is usually ready by mid-morning
-    # Pacific, so we try twice. GitHub may delay scheduled runs under load.
-    - cron: "0 15 * * *"   # ~07:00 US Pacific
-    - cron: "0 23 * * *"   # ~15:00 US Pacific
+    # Every 2 hours (UTC, at :17 past). Apple publishes yesterday's report at
+    # no fixed time, so frequent runs pick it up soon after it appears.
+    # GitHub may delay scheduled runs by 10-30 minutes under load.
+    - cron: "17 */2 * * *"
   workflow_dispatch:        # lets you run it manually from the Actions tab
     inputs:
       setup_analytics:
